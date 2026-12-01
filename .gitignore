@@ -1,0 +1,8 @@
+# real settings (bot token) and runtime state never go to git
+power-monitor.conf
+state
+queue
+loe.sched
+loe.sent
+*.log
+.DS_Store

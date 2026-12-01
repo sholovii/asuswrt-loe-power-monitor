@@ -1,0 +1,27 @@
+# Settings for power-monitor.sh
+# Copy this file to power-monitor.conf (next to the script on the router) and fill it in.
+# On the router: chmod 600 power-monitor.conf — the file holds the bot token.
+
+# Bot token from @BotFather
+BOT_TOKEN=""
+
+# Channel: "@channel_name" for a public one, or a numeric id like "-1001234567890" for a private one.
+# The bot must be a channel admin with permission to post messages.
+CHAT_ID=""
+
+# Indicator devices as space-separated MAC=IP pairs: devices on a power line with no backup.
+# The IP is looked up in the DHCP lease table by MAC; the IP given here is the fallback.
+# One device is enough; with several, power counts as "on" while at least one replies.
+TARGETS="AA:BB:CC:DD:EE:01=192.168.50.101 AA:BB:CC:DD:EE:02=192.168.50.102"
+
+# Check every 30 s; "power is off" after 2 failed checks in a row
+INTERVAL=30
+CHECKS_PER_RUN=2
+FAIL_THRESHOLD=2
+
+# --- LOE (Lvivoblenergo) outage schedule, optional ---
+# Your outage group as shown on https://poweron.loe.lviv.ua/ (e.g. "3.2"). Empty = off.
+LOE_GROUP=""
+# Reminders, in minutes: before a scheduled outage / before power is due back
+LOE_WARN_OFF="15 1"
+LOE_WARN_ON="15"
