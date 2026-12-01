@@ -4,5 +4,7 @@ state
 queue
 loe.sched
 loe.sent
+history
+stats.sent
 *.log
 .DS_Store

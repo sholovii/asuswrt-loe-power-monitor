@@ -19,9 +19,20 @@ INTERVAL=30
 CHECKS_PER_RUN=2
 FAIL_THRESHOLD=2
 
+# Hours "from-to" when messages arrive without sound (here 23:00–07:00). "" = always with sound.
+QUIET_HOURS="23-7"
+
+# Reports on the time without power: "week" goes out on Monday, "month" on the 1st,
+# both at STATS_HOUR and only if the period had outages. "" = no reports.
+STATS_REPORTS="week month"
+STATS_HOUR=9
+
 # --- LOE (Lvivoblenergo) outage schedule, optional ---
 # Your outage group as shown on https://poweron.loe.lviv.ua/ (e.g. "3.2"). Empty = off.
 LOE_GROUP=""
 # Reminders, in minutes: before a scheduled outage / before power is due back
 LOE_WARN_OFF="15 1"
 LOE_WARN_ON="15"
+# Real switching drifts from the schedule: an outage that begins up to this many minutes
+# ahead of the scheduled start still counts as scheduled
+LOE_TOLERANCE=30

@@ -13,6 +13,7 @@
 #   power-monitor.sh status     show the current state
 #   power-monitor.sh diag       print an environment and connectivity report
 #   power-monitor.sh loe        fetch and show the LOE outage schedule for LOE_GROUP
+#   power-monitor.sh stats      show the time without power this and last week / month
 #   power-monitor.sh autostart  survive reboots: set up start from a USB drive (stock firmware)
 #
 # Compatible with busybox ash (stock ASUS firmware / Merlin).
@@ -31,6 +32,9 @@ FAIL_FILE="$TMP_DIR/power-monitor.fails"   # "<count> <epoch> <HH:MM>" of the fi
 LOCK_DIR="$TMP_DIR/power-monitor.lock"
 LOG_FILE="$TMP_DIR/power-monitor.log"      # own log, kept short (lost on reboot)
 CRON_ID="power-monitor"
+
+HIST_FILE="$BASE_DIR/history"         # "start <epoch>" (recording began), then "<off> <on>" per outage
+STATS_SENT="$BASE_DIR/stats.sent"     # "<week start> <month start>" of the periods already reported
 
 LOE_SCHED="$BASE_DIR/loe.sched"       # cached schedule: "DD.MM.YYYY INTERVALS STAMP" per day
 LOE_SENT="$BASE_DIR/loe.sent"         # reminders already sent: "off|on <epoch> <minutes>"
@@ -52,10 +56,14 @@ LEASES_FILE="/var/lib/misc/dnsmasq.leases"
 CURL_OPTS=""          # extra curl options, if needed
 SEND_METHODS="openssl curl"   # tried in order; stock ASUS curl does nothing when run from cron
 TLS_VERIFY=1          # openssl: verify the server certificate when a CA bundle is found
+QUIET_HOURS="23-7"    # "from-to" hours when messages arrive without sound; empty = always with sound
+STATS_REPORTS="week month"   # reports on the time without power: Monday / the 1st; empty = off
+STATS_HOUR=9          # hour of the day the reports go out
 
 LOE_GROUP=""          # outage group, e.g. "3.2"; empty = schedule features off
 LOE_WARN_OFF="15 1"   # minutes before a scheduled outage to send a reminder
 LOE_WARN_ON="15"      # minutes before power is due back to send a reminder
+LOE_TOLERANCE=30      # minutes an outage may begin ahead of the schedule and still count as scheduled
 LOE_POLL=300          # seconds between schedule fetches
 LOE_TIMEOUT=8         # seconds to wait for the LOE server
 LOE_HOST="api.loe.lviv.ua"
@@ -131,8 +139,33 @@ find_ca_bundle() {
     return 1
 }
 
+# True during QUIET_HOURS ("23-7" = from 23:00 to 07:00): messages are then sent without sound.
+is_quiet() {
+    case "$QUIET_HOURS" in
+        *[!0-9-]*|*-*-*) return 1 ;;
+        ?*-?*) ;;
+        *) return 1 ;;
+    esac
+    q_h=$(date -d "@$(now)" +%H 2>/dev/null) || q_h=$(date +%H)
+    q_h=${q_h#0}
+    if [ "${QUIET_HOURS%-*}" -le "${QUIET_HOURS#*-}" ]; then
+        [ "$q_h" -ge "${QUIET_HOURS%-*}" ] && [ "$q_h" -lt "${QUIET_HOURS#*-}" ]
+    else
+        [ "$q_h" -ge "${QUIET_HOURS%-*}" ] || [ "$q_h" -lt "${QUIET_HOURS#*-}" ]
+    fi
+}
+
+# JSON body of a sendMessage call. UTF-8 goes as is, so no percent-encoding tools are needed.
+tg_body() {
+    tg_opt=""
+    is_quiet && tg_opt=',"disable_notification":true'
+    printf '{"chat_id":"%s","text":"%s"%s}' "$(json_escape "$CHAT_ID")" "$(json_escape "$1")" "$tg_opt"
+}
+
 send_curl() {
-    curl -sS -m 15 $CURL_OPTS \
+    c_opt=""
+    is_quiet && c_opt="--data-urlencode disable_notification=true"
+    curl -sS -m 15 $CURL_OPTS $c_opt \
         --data-urlencode "chat_id=$CHAT_ID" \
         --data-urlencode "text=$(printf '%s' "$1" | awk '{ gsub(/\{nl\}/, "\n"); printf "%s", $0 }')" \
         "https://api.telegram.org/bot$BOT_TOKEN/sendMessage" 2>&1
@@ -140,8 +173,7 @@ send_curl() {
 
 # Raw HTTPS request through openssl, for firmware where curl is restricted.
 send_openssl() {
-    # JSON body: UTF-8 goes as is, so no percent-encoding tools are needed
-    body="{\"chat_id\":\"$(json_escape "$CHAT_ID")\",\"text\":\"$(json_escape "$1")\"}"
+    body=$(tg_body "$1")
     len=$(printf '%s' "$body" | wc -c | tr -d ' ')
     vopts=""
     if [ "$TLS_VERIFY" = "1" ]; then
@@ -226,6 +258,7 @@ check_once() {
             log "початковий стан: світло є"
         elif [ "$state" = "off" ]; then
             set_state on "$ts"
+            echo "$since $ts" >> "$HIST_FILE"
             notify "🟢 Світло зʼявилось о $(date +%H:%M). Не було $(fmt_duration $((ts - since)))"
         fi
     else
@@ -239,7 +272,7 @@ check_once() {
                 log "початковий стан: світла нема"
             elif [ "$state" = "on" ]; then
                 set_state off "$first_ts"
-                notify "🔴 Світло зникло о $first_hm. Було $(fmt_duration $((first_ts - since)))"
+                notify "🔴 Світло зникло о $first_hm. Було $(fmt_duration $((first_ts - since)))$(loe_tag "$first_ts")"
             fi
         fi
     fi
@@ -597,6 +630,10 @@ loe_remind() {
         if [ "$L_NOW" -lt "$l_s" ]; then
             l_hit=$(loe_due off "$l_s")
             [ -n "$l_hit" ] || continue
+            if [ "$l_state" = "off" ]; then
+                log "ЛОЕ: нагадування про відключення о $(fmt_ts %H:%M "$l_s") пропущено, світла і так немає"
+                continue
+            fi
             l_left=$(( (l_s - L_NOW + 59) / 60 ))
             l_tail="до $(fmt_ts %H:%M "$l_e")"
             if [ "$l_e" -eq "$L_M1" ] && [ "$l_tomorrow" = 0 ]; then
@@ -624,6 +661,32 @@ loe_remind() {
         fi
     done < "$l_list"
     rm -f "$l_list"
+}
+
+# loe_tag EPOCH -> second line of the "power went out" message: does the outage
+# that began at EPOCH match the schedule? Real switching drifts from the
+# published times, so an outage may begin up to LOE_TOLERANCE minutes early.
+# Prints nothing when today's schedule is unknown.
+loe_tag() {
+    loe_enabled && loe_ready || return 0
+    loe_days
+    [ -n "$(loe_cached "$L_D0")" ] || return 0
+    l_hit=$(loe_intervals | awk -v t="$1" -v tol="$(( ${LOE_TOLERANCE:-0} * 60 ))" '
+        t >= $1 - tol && t < $2 { print $1, $2; exit }')
+    if [ -n "$l_hit" ]; then
+        l_s=${l_hit%% *}; l_e=${l_hit#* }
+        l_end=$(fmt_ts %H:%M "$l_e")
+        [ "$l_e" -eq "$L_M1" ] && l_end="24:00"
+        printf '%s' "{nl}📅 За графіком: $(fmt_ts %H:%M "$l_s")–$l_end"
+        return 0
+    fi
+    # a cached schedule that could not be refreshed may be out of date: say so
+    l_note=""
+    if [ -f "$LOE_FAILS" ]; then
+        read -r l_c l_first < "$LOE_FAILS"
+        [ $((L_NOW - l_first)) -ge 1800 ] && l_note=" (ЛОЕ не відповідає $(fmt_duration $((L_NOW - l_first))))"
+    fi
+    printf '%s' "{nl}⚠️ Поза графіком$l_note"
 }
 
 # Manual check over SSH: fetch, parse and show, without touching the cache.
@@ -674,6 +737,183 @@ loe_status() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# Statistics: how much of a week and of a month passed without power.
+#
+# Every outage that ended is one "<off> <on>" line (epochs) in the history
+# file, about 30 KB a year. Its first line, "start <epoch>", says since when
+# outages are recorded, so a period that began earlier is reported from there.
+# ---------------------------------------------------------------------------
+
+stats_ready() { [ "$(fmt_ts %s 0 2>/dev/null)" = "0" ]; }
+
+hist_init() { [ -f "$HIST_FILE" ] || echo "start $(now)" > "$HIST_FILE"; }
+
+hist_start() { awk '$1 == "start" { print $2; exit }' "$HIST_FILE" 2>/dev/null; }
+
+# Monday 00:00 of the week / the 1st 00:00 of the month that contains $1.
+# Stepping from noon to noon keeps both exact across DST changes, which never
+# fall on a Monday or on the 1st.
+st_week_start() {
+    set -- "$(loe_midnight "$1")" "$(fmt_ts %w "$1")"
+    loe_midnight $(( $1 + 43200 - ($2 + 6) % 7 * 86400 ))
+}
+st_month_start() {
+    set -- "$(loe_midnight "$1")" "$(fmt_ts %d "$1")"
+    loe_midnight $(( $1 + 43200 - (${2#0} - 1) * 86400 ))
+}
+
+# st_sum A B -> "TOTAL COUNT LONGEST": seconds without power inside [A, B),
+# the outage that is still going on included.
+st_sum() {
+    {
+        [ -f "$HIST_FILE" ] && cat "$HIST_FILE"
+        [ -f "$STATE_FILE" ] && read -r s_state s_since < "$STATE_FILE" \
+            && [ "$s_state" = "off" ] && echo "$s_since $(now)"
+    } | awk -v a="$1" -v b="$2" '
+        $1 == "start" || NF < 2 { next }
+        {
+            s = ($1 < a) ? a : $1; e = ($2 > b) ? b : $2; d = e - s
+            if (d > 0) { tot += d; n++; if (d > mx) mx = d }
+        }
+        END { printf "%d %d %d\n", tot, n, mx }'
+}
+
+# 112800 -> "31 год 20 хв". Hours are not folded into days: easier to compare.
+st_dur() {
+    set -- $(( $1 / 3600 )) $(( $1 % 3600 / 60 ))
+    if [ "$1" -gt 0 ] && [ "$2" -gt 0 ]; then echo "$1 год $2 хв"
+    elif [ "$1" -gt 0 ]; then echo "$1 год"
+    elif [ "$2" -gt 0 ]; then echo "$2 хв"
+    else echo "менше хвилини"
+    fi
+}
+
+# st_pct PART WHOLE -> "18,7%". awk, because the shell may only have 32-bit arithmetic.
+st_pct() {
+    awk -v p="$1" -v w="$2" 'BEGIN {
+        x = int(p * 1000 / w + 0.5)
+        if (x == 0) print "менше 0,1%"; else printf "%d,%d%%\n", int(x / 10), x % 10
+    }'
+}
+
+# 1 -> "1 відключення", 5 -> "5 відключень"
+st_count() {
+    case "$1" in
+        *1[1-4]) echo "$1 відключень" ;;
+        *[1-4]) echo "$1 відключення" ;;
+        *) echo "$1 відключень" ;;
+    esac
+}
+
+st_month_name() {
+    case "$1" in
+        01) echo "Січень" ;; 02) echo "Лютий" ;; 03) echo "Березень" ;; 04) echo "Квітень" ;;
+        05) echo "Травень" ;; 06) echo "Червень" ;; 07) echo "Липень" ;; 08) echo "Серпень" ;;
+        09) echo "Вересень" ;; 10) echo "Жовтень" ;; 11) echo "Листопад" ;; *) echo "Грудень" ;;
+    esac
+}
+
+# stats_text week|month A B -> report on the outages inside [A, B) and how the
+# period before it compares. Prints nothing if there were no outages or no records.
+stats_text() {
+    s_a=$2; s_b=$3
+    s_from=$(hist_start)
+    [ -n "$s_from" ] || return 0
+    s_ea=$s_a
+    [ "$s_from" -gt "$s_ea" ] && s_ea=$s_from
+    [ "$s_ea" -lt "$s_b" ] || return 0
+    set -- "$1" $(st_sum "$s_ea" "$s_b")        # kind total count longest
+    [ "$3" -gt 0 ] || return 0
+    if [ "$1" = "week" ]; then
+        s_label="Тиждень $(fmt_ts %d.%m "$s_ea")–$(fmt_ts %d.%m $((s_b - 43200)))"
+        s_pa=$(st_week_start $((s_a - 43200))); s_prev="Тижнем раніше"
+    else
+        s_label=$(st_month_name "$(fmt_ts %m "$s_a")")
+        [ "$s_ea" -gt "$s_a" ] && s_label="$s_label (з $(fmt_ts %d.%m "$s_ea"))"
+        s_pa=$(st_month_start $((s_a - 43200))); s_prev="Місяцем раніше"
+    fi
+    s_out="📊 $s_label: без світла $(st_dur "$2") ($(st_pct "$2" $((s_b - s_ea))))"
+    s_line=$(st_count "$3")
+    [ "$3" -gt 1 ] && s_line="$s_line, найдовше $(st_dur "$4")"
+    s_out="$s_out{nl}$s_line"
+    # compare only with a period that was recorded from its first day
+    if [ "$s_from" -le "$s_pa" ]; then
+        set -- $(st_sum "$s_pa" "$s_a")
+        if [ "$2" -gt 0 ]; then
+            s_out="$s_out{nl}$s_prev: $(st_dur "$1") ($(st_pct "$1" $((s_a - s_pa))))"
+        else
+            s_out="$s_out{nl}$s_prev відключень не було"
+        fi
+    fi
+    printf '%s' "$s_out"
+}
+
+# Last week's report goes out on Monday and last month's on the 1st, at
+# STATS_HOUR; later if the router was down then. A period without outages
+# produces no message.
+stats_report() {
+    [ -n "$STATS_REPORTS" ] || return 0
+    stats_ready || return 0
+    s_now=$(now); s_done_w=0; s_done_m=0; s_new=0
+    [ -f "$STATS_SENT" ] && read -r s_done_w s_done_m < "$STATS_SENT"
+    s_w=$(st_week_start "$s_now"); s_m=$(st_month_start "$s_now")
+    case " $STATS_REPORTS " in *" week "*)
+        if [ "${s_done_w:-0}" -lt "$s_w" ] && [ "$s_now" -ge $((s_w + STATS_HOUR * 3600)) ]; then
+            s_txt=$(stats_text week "$(st_week_start $((s_w - 43200)))" "$s_w")
+            [ -n "$s_txt" ] && notify "$s_txt"
+            s_done_w=$s_w; s_new=1
+        fi ;;
+    esac
+    case " $STATS_REPORTS " in *" month "*)
+        if [ "${s_done_m:-0}" -lt "$s_m" ] && [ "$s_now" -ge $((s_m + STATS_HOUR * 3600)) ]; then
+            s_txt=$(stats_text month "$(st_month_start $((s_m - 43200)))" "$s_m")
+            [ -n "$s_txt" ] && notify "$s_txt"
+            s_done_m=$s_m; s_new=1
+        fi ;;
+    esac
+    [ "$s_new" = 1 ] && echo "${s_done_w:-0} ${s_done_m:-0}" > "$STATS_SENT"
+    return 0
+}
+
+# stats_line LABEL A: the period from A until now, in one line.
+stats_line() {
+    s_ea=$2
+    [ "$s_from" -gt "$s_ea" ] && s_ea=$s_from
+    set -- "$1" $(st_sum "$s_ea" "$s_now")
+    if [ "$3" -gt 0 ]; then
+        echo "$1 (з $(fmt_ts %d.%m "$s_ea")): без світла $(st_dur "$2") ($(st_pct "$2" $((s_now - s_ea)))), $(st_count "$3")"
+    else
+        echo "$1 (з $(fmt_ts %d.%m "$s_ea")): відключень не було"
+    fi
+}
+
+# Manual check over SSH: the running week and month, then the reports for the last full ones.
+cmd_stats() {
+    stats_ready || { echo "date не вміє -d @epoch — статистика не працюватиме"; return 1; }
+    s_from=$(hist_start)
+    if [ -z "$s_from" ]; then
+        echo "Історії відключень ще немає: вона ведеться з першого запуску з планувальника"
+        return 0
+    fi
+    s_now=$(now); s_w=$(st_week_start "$s_now"); s_m=$(st_month_start "$s_now")
+    echo "Відключення записуються з $(fmt_ts '%d.%m.%Y %H:%M' "$s_from")"
+    stats_line "Цей тиждень" "$s_w"
+    stats_line "Цей місяць" "$s_m"
+    for s_kind in week month; do
+        if [ "$s_kind" = "week" ]; then
+            s_txt=$(stats_text week "$(st_week_start $((s_w - 43200)))" "$s_w"); s_name="Минулий тиждень"
+        else
+            s_txt=$(stats_text month "$(st_month_start $((s_m - 43200)))" "$s_m"); s_name="Минулий місяць"
+        fi
+        if [ -n "$s_txt" ]; then
+            printf '%s\n' "$s_txt" | awk '{ gsub(/\{nl\}/, "\n"); print }'
+        else
+            echo "$s_name: відключень не записано"
+        fi
+    done
+}
+
 # The router clock may not be synced yet right after boot — wait until it is.
 clock_ready() {
     command -v nvram >/dev/null 2>&1 || return 0
@@ -717,6 +957,8 @@ cmd_run() {
     fi
     # reminders first: cron starts the run at :00, so they go out on the minute
     loe_enabled && loe_ready && loe_remind
+    hist_init
+    stats_report
     i=1
     while [ "$i" -le "$CHECKS_PER_RUN" ]; do
         check_once
@@ -829,6 +1071,7 @@ INIT
 case "${1:-run}" in
     run) cmd_run ;;
     loe) cmd_loe ;;
+    stats) cmd_stats ;;
     autostart) cmd_autostart "$2" ;;
     diag) cmd_diag ;;
     status) cmd_status ;;
@@ -851,7 +1094,7 @@ case "${1:-run}" in
         echo "Прибрано з cron"
         ;;
     *)
-        echo "Використання: $0 {run|install|uninstall|test|status|diag|loe|autostart}" >&2
+        echo "Використання: $0 {run|install|uninstall|test|status|diag|loe|stats|autostart}" >&2
         exit 1
         ;;
 esac
